@@ -15,6 +15,27 @@ pebble install --emulator emery     # or: --phone <phone-ip>
 Use pebble.nix's binary cache (`cachix use pebble`), or the first `nix develop`
 compiles QEMU and V8 from source.
 
+## Build on your phone (Termux)
+
+From plain Termux (not inside a proot shell):
+
+```sh
+curl -fsSLo leave-now-build.sh https://raw.githubusercontent.com/Nairu/leave-now/main/scripts/termux-build.sh
+bash leave-now-build.sh
+```
+
+It asks for storage access if Termux doesn't have it, installs `proot-distro` and a Debian
+bookworm container (from `public.ecr.aws`, since Docker Hub downloads can get cut off), then
+inside Debian installs Python, Node and `pebble-tool`, the Pebble SDK, pulls this repo and runs
+`pebble build`. The result lands in `Download/leave-now.pbw`; open it with the Pebble app.
+
+Re-run the same command to rebuild after changes: finished steps are skipped and the source is
+pulled fresh. Set `LEAVENOW_DISTRO=<name>` to use a different existing container.
+
+Caveats: proot is slow, and the first run downloads a few GB (Debian packages, the SDK and its
+toolchain) and can take 20+ minutes. Only `pebble build` is set up; the emulator isn't. If a step
+fails, the script names it; re-running usually gets past network hiccups.
+
 ## Setup (each user)
 
 1. Get your own token at https://api-portal.rtt.io (free for personal use).
