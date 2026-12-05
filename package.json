@@ -1,0 +1,59 @@
+{
+  "name": "leavenow",
+  "author": "Niall",
+  "version": "0.1.0",
+  "keywords": [
+    "pebble-app"
+  ],
+  "private": true,
+  "dependencies": {},
+  "pebble": {
+    "displayName": "Leave Now",
+    "uuid": "3ab8b5b2-b1b2-4c83-8e6a-0173af3075a7",
+    "sdkVersion": "3",
+    "enableMultiJS": true,
+    "targetPlatforms": [
+      "emery"
+    ],
+    "capabilities": [
+      "configurable"
+    ],
+    "watchapp": {
+      "watchface": false
+    },
+    "messageKeys": [
+      "JS_READY",
+      "REQUEST",
+      "DIR",
+      "STATUS",
+      "TRAIN_COUNT",
+      "TRAIN_DEP[6]",
+      "TRAIN_PLAT[6]",
+      "TRAIN_FLAGS[6]",
+      "TRAIN_DELAY[6]",
+      "CFG_SEED50_M",
+      "CFG_SEED95_M",
+      "CFG_SEED50_E",
+      "CFG_SEED95_E",
+      "CFG_ALLOW_M",
+      "CFG_ALLOW_E",
+      "CFG_CUTOFF",
+      "CFG_HOME",
+      "CFG_WORK",
+      "CFG_WARN_M",
+      "CFG_WARN_E",
+      "CFG_SCHEDULE",
+      "CFG_EXCLUDE"
+    ],
+    "resources": {
+      "media": [
+        {
+          "type": "bitmap",
+          "name": "IMAGE_MENU_ICON",
+          "file": "images/menu_icon.png",
+          "menuIcon": true
+        }
+      ]
+    }
+  }
+}

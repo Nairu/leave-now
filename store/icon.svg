@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 144 144" width="144" height="144">
+  <circle cx="72" cy="72" r="70" fill="#000055"/>
+  <!-- countdown arc: 3/4 of the ring, starting at 12 o'clock, clockwise -->
+  <circle cx="72" cy="72" r="58" fill="none" stroke="#00AA55" stroke-width="11"
+          stroke-linecap="round" stroke-dasharray="273.3 364.4"
+          transform="rotate(-90 72 72)"/>
+  <!-- train front -->
+  <rect x="47" y="34" width="50" height="68" rx="13" fill="#FFFFFF"/>
+  <rect x="55" y="43" width="34" height="22" rx="4" fill="#000055"/>
+  <rect x="55" y="71" width="34" height="5" rx="2" fill="#FF5500"/>
+  <circle cx="61" cy="88" r="5" fill="#FFFF00"/>
+  <circle cx="83" cy="88" r="5" fill="#FFFF00"/>
+  <rect x="52" y="102" width="9" height="10" rx="2" fill="#FFFFFF"/>
+  <rect x="83" y="102" width="9" height="10" rx="2" fill="#FFFFFF"/>
+</svg>
