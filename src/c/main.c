@@ -4,6 +4,8 @@
 // Hold Down      cancel the trip in progress
 // Up / Down      force direction when no trip: Up = morning (home > work), Down = evening
 // Hold Down      (no trip) toggle "not commuting today": no alerts until tomorrow
+// Hold Up        toggle "at the station": show every departure with its platform,
+//                however soon (also switched on for 30 min when you log an arrival)
 // Short Select   just shows a hint, so a stray press does nothing
 // Back           exit; a trip in progress keeps timing while the app is closed
 //
@@ -28,6 +30,7 @@
 #define PK_EXCL 15
 #define PK_ALERT 16
 #define PK_TRAINS 17
+#define PK_FIX_DIRBUG 18    // set once the v0.5 trip-direction cleanup has run
 #define PK_VERSION_VAL 1
 
 #define WAKE_NONE 0
@@ -37,6 +40,9 @@
 #define WAKE_TIMEOUT_S 20   // give up waiting for the phone after this
 #define ALERT_OPEN_S 180    // an alert stays on screen this long
 #define TRAINS_MAX_AGE_S (3 * 3600)
+#define AT_STATION_S (30 * 60)  // "at the station" view lasts this long after arriving
+
+enum { VIEW_IDLE, VIEW_TRAVEL, VIEW_STATION };
 
 #define FLAG_CONFIRMED 1    // platform is RTT's actual, not just planned
 #define FLAG_BUS 2          // replacement bus
@@ -79,6 +85,8 @@ typedef struct {
   uint32_t skip_ymd;              // "not commuting today"
   uint32_t done_ymd[2];           // a trip was started this day, per direction
   int32_t buzzed;                 // scheduled time of the last train we buzzed for
+  int32_t arrived_at;             // start of the "at the station" view; 0 = off
+  uint8_t arrived_dir;
 } AlertMemo;
 
 typedef struct {
@@ -133,6 +141,21 @@ static void load_all(void) {
     }
   }
   if (persist_exists(PK_ACTIVE)) persist_read_data(PK_ACTIVE, &s_trip, sizeof(s_trip));
+
+  // Up to v0.5 every trip was filed as a morning trip (the direction was read
+  // after the trip was marked active, so it returned the previous trip's).
+  // The morning log mixes both directions and can't be untangled: start over.
+  if (!persist_exists(PK_FIX_DIRBUG)) {
+    bool had = s_rings[0].count || s_rings[1].count;
+    memset(s_rings, 0, sizeof(s_rings));
+    persist_delete(PK_RING_BASE);
+    persist_delete(PK_RING_BASE + 1);
+    persist_write_int(PK_FIX_DIRBUG, 1);
+    if (had) {
+      snprintf(s_flash, sizeof(s_flash), "Trip log reset (bug fix)");
+      s_flash_until = time(NULL) + 15;
+    }
+  }
   if (persist_exists(PK_CFG)) persist_read_data(PK_CFG, &s_cfg, sizeof(s_cfg));
   if (persist_exists(PK_SCHED)) persist_read_data(PK_SCHED, &s_sched, sizeof(s_sched));
   if (persist_exists(PK_EXCL)) persist_read_data(PK_EXCL, &s_excl, sizeof(s_excl));
@@ -200,8 +223,26 @@ static void alert_state(AlertState *a) {
   a->dir_mask = (uint8_t)((s_cfg.warn[0] ? 1 : 0) | (s_cfg.warn[1] ? 2 : 0));
 }
 
+static bool at_station(time_t now) {
+  return !s_trip.active && s_alert.arrived_at && now - s_alert.arrived_at < AT_STATION_S &&
+         now >= s_alert.arrived_at;
+}
+
+static int current_view(time_t now) {
+  if (s_trip.active) return VIEW_TRAVEL;
+  return at_station(now) ? VIEW_STATION : VIEW_IDLE;
+}
+
+// Time-of-day direction, ignoring any trip or station view.
+static int dir_by_clock(time_t now) {
+  if (s_dir_override >= 0) return s_dir_override;
+  struct tm *t = localtime(&now);
+  return t->tm_hour < s_cfg.cutoff_hour ? DIR_MORNING : DIR_EVENING;
+}
+
 static int current_dir(time_t now) {
   if (s_trip.active) return s_trip.dir;
+  if (at_station(now)) return s_alert.arrived_dir;
   if (s_dir_override >= 0) return s_dir_override;
   struct tm *t = localtime(&now);
   return t->tm_hour < s_cfg.cutoff_hour ? DIR_MORNING : DIR_EVENING;
@@ -234,6 +275,7 @@ static void request_trains(void) {
 
 static void set_direction(int dir) {
   if (s_trip.active) { flash("Trip running"); return; }
+  if (s_alert.arrived_at) { s_alert.arrived_at = 0; save_alert(); }
   s_dir_override = dir;
   s_train_count = 0;
   s_train_dir = -1;
@@ -247,8 +289,31 @@ static void fmt_hhmm(char *buf, size_t n, time_t t) {
   strftime(buf, n, clock_is_24h_style() ? "%H:%M" : "%I:%M", localtime(&t));
 }
 
+// Which trains to show, and how catchable each is, for the current view.
+// Idle: only trains you can still make from your door. Travelling: everything
+// ahead, so you can see the one you're running for. At the station: everything,
+// judged only on the walk to the platform.
+static int pick_rows(time_t now, int dir, int view, int *idx, CatchState *cs, int32_t *slack) {
+  if (s_train_dir != dir) return 0;
+  TripStats st;
+  stats_for(dir, &st);
+  int32_t elapsed = view == VIEW_TRAVEL ? (int32_t)(now - s_trip.start)
+                  : view == VIEW_STATION ? 0x3FFFFFFF  /* door-to-station already done */
+                  : -1;
+  int n = 0;
+  for (int i = 0; i < s_train_count && n < ROWS; i++) {
+    if (s_trains[i].dep < now) continue;
+    CatchState c = classify((int32_t)now, s_trains[i].dep, &st, s_cfg.allow[dir], elapsed, &slack[n]);
+    if (c == CATCH_LATE && view == VIEW_IDLE) continue;
+    idx[n] = i;
+    cs[n] = c;
+    n++;
+  }
+  return n;
+}
+
 static void draw_row(GContext *ctx, int y, int w, const Train *tr, CatchState cs,
-                     int32_t slack, bool travelling) {
+                     int32_t slack, int view, time_t now) {
   char tbuf[8], pbuf[10], sbuf[28];
   GFont big = fonts_get_system_font(FONT_KEY_GOTHIC_28_BOLD);
   GFont mid = fonts_get_system_font(FONT_KEY_GOTHIC_18_BOLD);
@@ -274,19 +339,32 @@ static void draw_row(GContext *ctx, int y, int w, const Train *tr, CatchState cs
                      GTextOverflowModeFill, GTextAlignmentRight, NULL);
 
   int mins = (int)(slack / 60);
+  int to_go = (int)((tr->dep - now) / 60);
   GColor bg, fg;
-  switch (cs) {
+  if (view == VIEW_STATION) {
+    // Only the walk to the platform matters now.
+    if (cs == CATCH_SAFE) {
+      bg = PBL_IF_COLOR_ELSE(GColorIslamicGreen, GColorBlack);
+      fg = GColorWhite;
+      if (to_go == 0) snprintf(sbuf, sizeof(sbuf), "Departing now");
+      else snprintf(sbuf, sizeof(sbuf), "Departs in %d min", to_go);
+    } else {
+      bg = PBL_IF_COLOR_ELSE(GColorChromeYellow, GColorWhite);
+      fg = GColorBlack;
+      snprintf(sbuf, sizeof(sbuf), to_go ? "Run!  %d min" : "Run!  departing", to_go);
+    }
+  } else switch (cs) {
     case CATCH_SAFE:
       bg = PBL_IF_COLOR_ELSE(GColorIslamicGreen, GColorBlack);
       fg = GColorWhite;
-      if (travelling) snprintf(sbuf, sizeof(sbuf), "On track  +%d min", mins);
+      if (view == VIEW_TRAVEL) snprintf(sbuf, sizeof(sbuf), "On track  +%d min", mins);
       else if (mins == 0) snprintf(sbuf, sizeof(sbuf), "LEAVE NOW");
       else snprintf(sbuf, sizeof(sbuf), "Leave in %d min", mins);
       break;
     case CATCH_RUSH:
       bg = PBL_IF_COLOR_ELSE(GColorChromeYellow, GColorWhite);
       fg = GColorBlack;
-      snprintf(sbuf, sizeof(sbuf), travelling ? "At risk  50/50" : "RUSH  50/50");
+      snprintf(sbuf, sizeof(sbuf), view == VIEW_TRAVEL ? "At risk  50/50" : "RUSH  50/50");
       break;
     default:
       bg = PBL_IF_COLOR_ELSE(GColorDarkCandyAppleRed, GColorWhite);
@@ -311,22 +389,26 @@ static void canvas_update(Layer *layer, GContext *ctx) {
   int w = b.size.w, h = b.size.h;
   time_t now = time(NULL);
   int dir = current_dir(now);
+  int view = current_view(now);
   TripStats st;
   stats_for(dir, &st);
   int32_t elapsed = s_trip.active ? (int32_t)(now - s_trip.start) : -1;
-  int32_t allow = s_cfg.allow[dir];
   char buf[48];
 
   graphics_context_set_fill_color(ctx, GColorWhite);
   graphics_fill_rect(ctx, b, 0, GCornerNone);
 
   // Header
-  graphics_context_set_fill_color(ctx, s_trip.active ? PBL_IF_COLOR_ELSE(GColorDukeBlue, GColorBlack)
-                                                     : GColorBlack);
+  graphics_context_set_fill_color(ctx, view == VIEW_TRAVEL ? PBL_IF_COLOR_ELSE(GColorDukeBlue, GColorBlack)
+                                    : view == VIEW_STATION ? PBL_IF_COLOR_ELSE(GColorIslamicGreen, GColorBlack)
+                                    : GColorBlack);
   graphics_fill_rect(ctx, GRect(0, 0, w, 30), 0, GCornerNone);
   graphics_context_set_text_color(ctx, GColorWhite);
-  if (s_trip.active) {
+  if (view == VIEW_TRAVEL) {
     snprintf(buf, sizeof(buf), "EN ROUTE %d:%02d", (int)(elapsed / 60), (int)(elapsed % 60));
+  } else if (view == VIEW_STATION) {
+    const char *here = dir == DIR_MORNING ? s_cfg.home : s_cfg.work;
+    snprintf(buf, sizeof(buf), "AT %s", here[0] ? here : "STATION");
   } else {
     if (!s_cfg.home[0] || !s_cfg.work[0]) snprintf(buf, sizeof(buf), "Set stations");
     else if (dir == DIR_MORNING) snprintf(buf, sizeof(buf), "%s > %s", s_cfg.home, s_cfg.work);
@@ -340,24 +422,17 @@ static void canvas_update(Layer *layer, GContext *ctx) {
                      GRect(w - 56, 3, 50, 22), GTextOverflowModeFill, GTextAlignmentRight, NULL);
 
   // Trains
-  int y = 34, shown = 0;
   const int row_h = 54;
-  if (s_train_dir == dir) {
-    for (int i = 0; i < s_train_count && shown < ROWS; i++) {
-      const Train *tr = &s_trains[i];
-      if (tr->dep < now) continue;
-      int32_t slack;
-      CatchState cs = classify((int32_t)now, tr->dep, &st, allow, elapsed, &slack);
-      if (cs == CATCH_LATE && !s_trip.active) continue;  // idle: only catchable trains
-      draw_row(ctx, y, w, tr, cs, slack, s_trip.active);
-      y += row_h;
-      shown++;
-    }
-  }
+  int idx[ROWS];
+  CatchState cs[ROWS];
+  int32_t slack[ROWS];
+  int shown = pick_rows(now, dir, view, idx, cs, slack);
+  for (int r = 0; r < shown; r++) draw_row(ctx, 34 + r * row_h, w, &s_trains[idx[r]], cs[r], slack[r], view, now);
   if (!shown) {
     const char *msg = !s_js_ready ? "Waiting for phone..."
                       : s_status[0] ? s_status
-                      : (s_train_dir != dir ? "Loading trains..." : "No catchable trains");
+                      : s_train_dir != dir ? "Loading trains..."
+                      : view == VIEW_STATION ? "No more departures" : "No catchable trains";
     graphics_context_set_text_color(ctx, GColorBlack);
     graphics_draw_text(ctx, msg, fonts_get_system_font(FONT_KEY_GOTHIC_18_BOLD),
                        GRect(6, 80, w - 12, 50), GTextOverflowModeWordWrap,
@@ -381,6 +456,7 @@ static void canvas_update(Layer *layer, GContext *ctx) {
   else if (s_status[0]) line2 = s_status;
   else if (s_last_rx && now - s_last_rx > STALE_S) line2 = "Train data stale";
   else if (s_trip.active) line2 = "Hold Sel=arrived  Hold Dn=cancel";
+  else if (view == VIEW_STATION) line2 = "At station view  Hold Up=exit";
   else if (s_alert.skip_ymd == today_ymd()) line2 = "Alerts off today (hold Down)";
   else line2 = "Hold Select: leaving now";
   graphics_draw_text(ctx, line2, small, GRect(4, h - 18, w - 8, 16), GTextOverflowModeTrailingEllipsis,
@@ -402,9 +478,12 @@ static void select_long(ClickRecognizerRef r, void *ctx) {
   touched();
   time_t now = time(NULL);
   if (!s_trip.active) {
-    s_trip.active = 1;
+    // Work out the direction first: once the trip is active, current_dir()
+    // returns the trip's own (stale) direction.
+    s_trip.dir = (uint8_t)dir_by_clock(now);
     s_trip.start = (int32_t)now;
-    s_trip.dir = (uint8_t)current_dir(now);
+    s_trip.active = 1;
+    s_alert.arrived_at = 0;
     save_trip();
     s_alert.done_ymd[s_trip.dir] = today_ymd();  // you're going: no more alerts this way today
     save_alert();
@@ -418,6 +497,9 @@ static void select_long(ClickRecognizerRef r, void *ctx) {
       save_ring(s_trip.dir);
       snprintf(msg, sizeof(msg), "Logged %d:%02d", (int)(dur / 60), (int)(dur % 60));
       vibes_double_pulse();
+      s_alert.arrived_at = (int32_t)now;  // you're at the station: show what's leaving
+      s_alert.arrived_dir = s_trip.dir;
+      save_alert();
     } else {
       snprintf(msg, sizeof(msg), "Discarded (%d min)", (int)(dur / 60));
     }
@@ -458,6 +540,24 @@ static void up_click(ClickRecognizerRef r, void *ctx) {
   set_direction(DIR_MORNING);
 }
 
+static void up_long(ClickRecognizerRef r, void *ctx) {
+  touched();
+  if (s_trip.active) { flash("Trip running"); return; }
+  time_t now = time(NULL);
+  if (at_station(now)) {
+    s_alert.arrived_at = 0;
+    flash("Left station view");
+  } else {
+    s_alert.arrived_dir = (uint8_t)current_dir(now);
+    s_alert.arrived_at = (int32_t)now;
+    flash("At the station");
+  }
+  save_alert();
+  vibes_short_pulse();
+  request_trains();
+  layer_mark_dirty(s_canvas);
+}
+
 static void down_click(ClickRecognizerRef r, void *ctx) {
   touched();
   if (s_trip.active) {
@@ -472,6 +572,7 @@ static void click_config(void *ctx) {
   window_single_click_subscribe(BUTTON_ID_SELECT, select_click);
   window_long_click_subscribe(BUTTON_ID_SELECT, 700, select_long, NULL);
   window_single_click_subscribe(BUTTON_ID_UP, up_click);
+  window_long_click_subscribe(BUTTON_ID_UP, 700, up_long, NULL);
   window_single_click_subscribe(BUTTON_ID_DOWN, down_click);
   window_long_click_subscribe(BUTTON_ID_DOWN, 700, down_long, NULL);
 }
@@ -479,7 +580,7 @@ static void click_config(void *ctx) {
 // ---------------------------------------------------------------- tick / buzz
 
 static void maybe_buzz(time_t now) {
-  if (s_trip.active || s_wake_mode != WAKE_NONE) return;
+  if (s_trip.active || s_wake_mode != WAKE_NONE || at_station(now)) return;
   int dir = current_dir(now);
   if (s_train_dir != dir) return;
   TripStats st;

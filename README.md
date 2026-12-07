@@ -52,6 +52,7 @@ fails, the script names it; re-running usually gets past network hiccups.
 | Up / Down | With no trip running: force the morning (home > work) or evening (work > home) route. Otherwise the route comes from the time of day. |
 | Short Select | Only shows a hint, so a stray press does nothing. |
 | Hold Down (no trip) | "Not commuting today": no alerts until tomorrow. Hold again to undo. |
+| Hold Up | "At the station" view: every departure with its platform, however soon, judged only on the walk to the platform. Turns on by itself for 30 min when you log an arrival. Hold again to leave it. |
 | Back | Exit. A trip in progress keeps timing while the app is closed. |
 
 Where to press the second time: wherever you set the matching "station-to-platform"

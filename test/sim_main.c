@@ -163,6 +163,15 @@ static void send_trains(int dir, int n, const time_t *deps, const int *delays) {
 int main(void) {
   setenv("TZ", "UTC", 1); tzset();
 
+  // A v0.5 install: trips in the morning log only. The first v0.6 launch clears it.
+  TripRing old; memset(&old, 0, sizeof old); ring_push(&old, 1100); ring_push(&old, 700);
+  persist_write_data(PK_RING_BASE, &old, sizeof old);
+  g_now = AT(-1, 19, 0);
+  launch(APP_LAUNCH_USER, 0);
+  assert(s_rings[0].count == 0 && !persist_exists(PK_RING_BASE) && persist_exists(PK_FIX_DIRBUG));
+  assert(strcmp(s_flash, "Trip log reset (bug fix)") == 0);
+  deinit();
+
   // Sunday evening: set up; on exit the next wakeup is Monday 07:00 morning CHECK.
   g_now = AT(-1, 20, 0);
   launch(APP_LAUNCH_USER, 0);
@@ -246,6 +255,46 @@ int main(void) {
   send_trains(DIR_MORNING, 1, d2, NULL);
   tick(NULL, SECOND_UNIT);
   assert(!g_popped);
+
+  // ---- direction bug: an evening trip after a morning one is an evening trip
+  g_now = AT(8, 7, 40);
+  launch(APP_LAUNCH_USER, 0);
+  select_long(NULL, NULL);                               // leave home
+  assert(s_trip.dir == DIR_MORNING);
+  g_now = AT(8, 7, 58);
+  select_long(NULL, NULL);                               // at Northampton: logged
+  assert(s_rings[DIR_MORNING].count == 1 && s_rings[DIR_EVENING].count == 0);
+  deinit();
+  g_now = AT(8, 17, 30);
+  launch(APP_LAUNCH_USER, 0);
+  assert(s_rings[DIR_MORNING].count == 1);               // cleanup ran once, not again
+  select_long(NULL, NULL);                               // leave the office
+  assert(s_trip.dir == DIR_EVENING && current_dir(g_now) == DIR_EVENING);
+  js_ready();
+  time_t ev[3] = {AT(8, 17, 52), AT(8, 17, 54), AT(8, 18, 20)};
+  send_trains(DIR_EVENING, 3, ev, NULL);
+  g_now = AT(8, 17, 50);
+  select_long(NULL, NULL);                               // on the Euston concourse: logged
+  assert(s_rings[DIR_EVENING].count == 1 && s_rings[DIR_MORNING].count == 1);
+
+  // ---- at the station: imminent trains stay visible, with only the walk counted
+  assert(current_view(g_now) == VIEW_STATION && current_dir(g_now) == DIR_EVENING);
+  int idx[ROWS]; CatchState cs[ROWS]; int32_t sl[ROWS];
+  int n = pick_rows(g_now, DIR_EVENING, VIEW_STATION, idx, cs, sl);
+  assert(n == 3 && idx[0] == 0 && cs[0] == CATCH_LATE);  // 2 min away, 3 min walk: "Run!"
+  assert(cs[1] == CATCH_SAFE && sl[1] == 60);            // 4 min away: "Departs in 4"
+  // the old behaviour (idle view) would have hidden both 17:52 and 17:54
+  n = pick_rows(g_now, DIR_EVENING, VIEW_IDLE, idx, cs, sl);
+  assert(n == 1 && idx[0] == 2);
+  // no leave-now buzz while at the station
+  int before = g_double; maybe_buzz(g_now); assert(g_double == before);
+  // it lapses after 30 minutes, and Hold Up turns it on and off by hand
+  g_now = AT(8, 18, 21);
+  assert(current_view(g_now) == VIEW_IDLE);
+  up_long(NULL, NULL);
+  assert(current_view(g_now) == VIEW_STATION);
+  up_long(NULL, NULL);
+  assert(current_view(g_now) == VIEW_IDLE);
 
   puts("wakeup simulation passed");
   return 0;
